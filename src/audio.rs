@@ -101,6 +101,12 @@ fn capture(
         }
     }
     let mut next = Instant::now() + Duration::from_millis(30);
+    // Diagnostics only: how late the 10 ms feeder tick runs, and how often it had to drop audio to catch up.
+    let mut diag_at = Instant::now();
+    let mut diag_beat = Instant::now();
+    let mut max_late_ms = 0u128;
+    let mut late_ticks = 0u64;
+    let mut catchup_clears = 0u64;
     let mut packed = Vec::with_capacity(7680);
     let mut endpoint_check = Instant::now();
     loop {
@@ -227,6 +233,11 @@ fn capture(
             }
         });
         if Instant::now() >= next {
+            let late = Instant::now().saturating_duration_since(next).as_millis();
+            max_late_ms = max_late_ms.max(late);
+            if late > 30 {
+                late_ticks += 1;
+            }
             sys.fill(0);
             microphone.fill(0);
             comms.fill(0);
@@ -257,6 +268,7 @@ fn capture(
             }
             next += Duration::from_millis(10);
             if next.elapsed() > Duration::from_millis(250) {
+                catchup_clears += 1;
                 next = Instant::now() + Duration::from_millis(10);
                 if let Some(s) = system.as_mut() {
                     s.queue.clear();
@@ -271,6 +283,39 @@ fn capture(
         } else {
             thread::sleep(Duration::from_millis(2));
         }
+        if diag_at.elapsed() >= Duration::from_secs(2) {
+            diag_at = Instant::now();
+            let mut sys_d = ((0, 0, 0), (0, 0, 0));
+            let mut mic_d = ((0, 0, 0), (0, 0, 0));
+            let mut com_d = ((0, 0, 0), (0, 0, 0));
+            let add = |acc: &mut ((u64, u64, u64), (u64, u64, u64)), v: ((u64, u64, u64), (u64, u64, u64))| {
+                acc.0 = (acc.0 .0 + v.0 .0, acc.0 .1 + v.0 .1, acc.0 .2 + v.0 .2);
+                acc.1 = (acc.1 .0 + v.1 .0, acc.1 .1 + v.1 .1, acc.1 .2 + v.1 .2);
+            };
+            if let Some(s) = system.as_mut() {
+                add(&mut sys_d, s.diag_delta());
+            }
+            if let Some(s) = mic.as_mut() {
+                add(&mut mic_d, s.diag_delta());
+            }
+            for (_, voice, s) in &mut sessions {
+                add(if *voice { &mut com_d } else { &mut sys_d }, s.diag_delta());
+            }
+            let changed = sys_d.0 != (0, 0, 0) || mic_d.0 != (0, 0, 0) || com_d.0 != (0, 0, 0) || late_ticks > 0 || catchup_clears > 0;
+            if changed || diag_beat.elapsed() >= Duration::from_secs(30) {
+                diag_beat = Instant::now();
+                writeln!(
+                    log.lock().unwrap(),
+                    "AUDIODIAG 2s: system gaps+{} clears+{} starved_ms+{} | mic gaps+{} clears+{} starved_ms+{} | comms gaps+{} clears+{} starved_ms+{} | feeder max_late_ms={} late_ticks(>30ms)={} catchup_clears={} | sessions={} (totals sys {:?} mic {:?} comms {:?}; gaps,clears,starved_ms)",
+                    sys_d.0 .0, sys_d.0 .1, sys_d.0 .2, mic_d.0 .0, mic_d.0 .1, mic_d.0 .2, com_d.0 .0, com_d.0 .1, com_d.0 .2,
+                    max_late_ms, late_ticks, catchup_clears, sessions.len(), sys_d.1, mic_d.1, com_d.1
+                )
+                .ok();
+            }
+            max_late_ms = 0;
+            late_ticks = 0;
+            catchup_clears = 0;
+        }
     }
     Ok(())
 }
@@ -283,6 +328,11 @@ struct Source {
     meter: crate::levels::Meter,
     last_meter: Instant,
     gaps: u64,
+    // Diagnostics only (never read by the audio path): discontinuity/queue-clear/starve counters.
+    queue_clears: u64,
+    starved_bytes: u64,
+    last_data: Instant,
+    snap: (u64, u64, u64),
     process_handle: Option<windows_sys::Win32::Foundation::HANDLE>,
     endpoint_id: Option<String>,
 }
@@ -345,6 +395,10 @@ impl Source {
             meter: crate::levels::Meter::new(),
             last_meter: Instant::now(),
             gaps: 0,
+            queue_clears: 0,
+            starved_bytes: 0,
+            last_data: Instant::now(),
+            snap: (0, 0, 0),
             process_handle,
             endpoint_id,
         })
@@ -370,19 +424,40 @@ impl Source {
                     .extend(std::iter::repeat_n(0, frames as usize * 4));
             } else {
                 self.queue.extend(&self.scratch[..frames as usize * 4]);
+                self.last_data = Instant::now();
             }
         }
         if self.queue.len() > 48000 * 4 {
             self.queue.clear();
             self.gaps += 1;
+            self.queue_clears += 1;
         }
         Ok(())
     }
     fn read(&mut self, out: &mut [u8], gain: i32) {
+        let mut missing = 0u64;
         for x in out.iter_mut() {
-            *x = self.queue.pop_front().unwrap_or(0);
+            *x = match self.queue.pop_front() {
+                Some(b) => b,
+                None => {
+                    missing += 1;
+                    0
+                }
+            };
+        }
+        // Diagnostics: bytes zero-filled while this source was delivering sound a moment ago.
+        // (Zero-fill while a loopback has nothing to play is normal and is not counted.)
+        if missing > 0 && self.last_data.elapsed() < Duration::from_millis(250) {
+            self.starved_bytes += missing;
         }
         self.meter.process(out, gain);
+    }
+    /// (gaps, queue clears, starved ms) since the previous call, and the totals.
+    fn diag_delta(&mut self) -> ((u64, u64, u64), (u64, u64, u64)) {
+        let now = (self.gaps, self.queue_clears, self.starved_bytes / 192); // 192 bytes = 1 ms of 48 kHz s16 stereo
+        let d = (now.0 - self.snap.0, now.1 - self.snap.1, now.2 - self.snap.2);
+        self.snap = now;
+        (d, now)
     }
     fn report(&mut self, status: &Status, log: &Arc<Mutex<std::fs::File>>, gain: i32) {
         if self.last_meter.elapsed() > Duration::from_secs(2) {

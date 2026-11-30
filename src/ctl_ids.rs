@@ -21,7 +21,55 @@ pub const QUICK_LEN: [usize; 4] = [8806, 8807, 8808, 8809];
 /// Editable tagline under the app name (Appearance page).
 pub const TAGLINE_EDIT: usize = 8810;
 pub const QUICK_SECS: [u64; 4] = [15, 30, 60, 120];
-pub const ALL: [usize; 12] = [TAGLINE_EDIT, PAUSE_KEY, APPLY_PAUSE, TEMPLATE_EDIT, APPLY_TEMPLATE, TEMPLATE_PREVIEW, HOME_SUBPAGE, REPLAY_SLIDER, QUICK_LEN[0], QUICK_LEN[1], QUICK_LEN[2], QUICK_LEN[3]];
+/// Smooth library scroll: posted by the main window's scroll timer to the message loop.
+pub const SCROLL_TICK: usize = 8811;
+/// Library rows: the first five keep their original ids 100-104, the rest use 162-174.
+pub const LIB_ROWS: usize = 18;
+pub fn row_id(i: usize) -> i32 {
+    if i < 5 { 100 + i as i32 } else { 162 + (i - 5) as i32 }
+}
+pub fn row_index(id: i32) -> Option<usize> {
+    match id {
+        100..=104 => Some((id - 100) as usize),
+        162..=174 => Some((id - 162) as usize + 5),
+        _ => None,
+    }
+}
+/// Command a library row posts: kind 0 = context menu, 1 = trash, 2 = star.
+pub fn row_cmd(kind: usize, row: usize) -> usize {
+    if row < 5 { [200, 210, 220][kind] + row } else { 6000 + kind * 100 + row }
+}
+/// Inverse of `row_cmd`: (kind, row) when `cmd` is a library row command.
+pub fn row_cmd_decode(cmd: usize) -> Option<(usize, usize)> {
+    match cmd {
+        200..=204 => Some((0, cmd - 200)),
+        210..=214 => Some((1, cmd - 210)),
+        220..=224 => Some((2, cmd - 220)),
+        6000..=6299 if (cmd - 6000) % 100 < LIB_ROWS => Some(((cmd - 6000) / 100, (cmd - 6000) % 100)),
+        _ => None,
+    }
+}
+/// Sidebar Home recent cards: ids 120..=123. They post their own commands (6400 block) so the
+/// handlers resolve the clip through the Home list, not the library rows.
+pub const HOME_CARDS: usize = 4;
+pub fn home_id(i: usize) -> i32 {
+    120 + i as i32
+}
+pub fn home_index(id: i32) -> Option<usize> {
+    if (120..120 + HOME_CARDS as i32).contains(&id) { Some((id - 120) as usize) } else { None }
+}
+/// Command a Home card posts: kind 1 = trash, 2 = star.
+pub fn home_cmd(kind: usize, i: usize) -> usize {
+    6400 + kind * 10 + i
+}
+pub fn home_cmd_decode(cmd: usize) -> Option<(usize, usize)> {
+    match cmd {
+        6410..=6413 => Some((1, cmd - 6410)),
+        6420..=6423 => Some((2, cmd - 6420)),
+        _ => None,
+    }
+}
+pub const ALL: [usize; 13] = [SCROLL_TICK, TAGLINE_EDIT, PAUSE_KEY, APPLY_PAUSE, TEMPLATE_EDIT, APPLY_TEMPLATE, TEMPLATE_PREVIEW, HOME_SUBPAGE, REPLAY_SLIDER, QUICK_LEN[0], QUICK_LEN[1], QUICK_LEN[2], QUICK_LEN[3]];
 /// Id blocks owned by other code (Replay cards, Home cards, Appearance choice cards,
 /// library chips, editor and dialog controls, menu commands). New ids must stay outside.
 #[cfg(test)]
@@ -40,6 +88,36 @@ const RESERVED: [(usize, usize); 10] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn row_ids_round_trip_and_are_all_hidden_with_the_library() {
+        for i in 0..LIB_ROWS {
+            assert_eq!(row_index(row_id(i)), Some(i));
+            let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/replay_design.rs")).unwrap();
+            let line = src.lines().find(|l| l.contains("const CLIPS_IDS")).unwrap();
+            assert!(line.contains(&format!("{}", row_id(i))), "row {i} not hidden with the library");
+            for k in 0..3 {
+                assert_eq!(row_cmd_decode(row_cmd(k, i)), Some((k, i)));
+            }
+        }
+    }
+    #[test]
+    fn home_card_commands_round_trip_and_never_collide_with_row_commands() {
+        for i in 0..HOME_CARDS {
+            assert_eq!(home_index(home_id(i)), Some(i));
+            assert_eq!(row_index(home_id(i)), None);
+            for k in 1..=2 {
+                assert_eq!(home_cmd_decode(home_cmd(k, i)), Some((k, i)));
+                assert_eq!(row_cmd_decode(home_cmd(k, i)), None);
+            }
+        }
+        for r in 0..LIB_ROWS {
+            for k in 0..3 {
+                assert_eq!(home_cmd_decode(row_cmd(k, r)), None);
+            }
+        }
+        assert_eq!(home_index(124), None);
+        assert_eq!(home_index(119), None);
+    }
     #[test]
     fn ids_are_distinct_and_outside_reserved_blocks() {
         for (i, a) in ALL.iter().enumerate() {

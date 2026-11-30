@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod analysis;
+mod autorestart;
 mod home_stats;
 #[cfg(windows)]
 mod audio;
@@ -21,6 +22,7 @@ mod display;
 mod editor;
 mod export;
 mod ease;
+mod smooth;
 mod ctl_ids;
 mod file_prefs;
 #[cfg(windows)]
@@ -63,6 +65,7 @@ mod welcome_draw;
 #[cfg(windows)]
 mod icon_upload;
 
+mod thumb_cache;
 #[cfg(windows)]
 mod thumbs;
 #[cfg(windows)]
@@ -488,10 +491,11 @@ mod app {
         EnableWindow(GetDlgItem(parent, 70), if count > 0 { 1 } else { 0 });
         let filters = crate::catalog::filter().lock().unwrap().clone();
         crate::library_view::refresh_tags(parent, dir);
-        let offset = (GetPropW(parent, wide("library-offset").as_ptr()) as usize).min(
-            count.saturating_sub(crate::library_view::capacity_for(parent)),
-        );
-        SetPropW(parent, wide("library-offset").as_ptr(), offset as _);
+        let offset = crate::library_view::sync_scroll(parent, count);
+        // The rows hold the clips from the scroll position's first row, so a glide in progress
+        // keeps its cards; at rest this is the offset itself.
+        let (fill, _) = crate::library_view::view_state(parent);
+        let fill_capacity = crate::library_view::fill_capacity_for(parent);
         SetPropW(parent, wide("library-count").as_ptr(), count as _);
         let bar = GetDlgItem(parent, 37);
         if !bar.is_null() {
@@ -515,14 +519,7 @@ mod app {
                         "No matches. Clear filters.".to_string()
                     }
                 } else {
-                    format!(
-                        "{}-{} of {}{}",
-                        if count == 0 { 0 } else { offset + 1 },
-                        (offset + capacity).min(count),
-                        count,
-                        [" / newest", " / oldest", " / longest", " / shortest"]
-                            [filters.sort.min(3)]
-                    )
+                    crate::library_view::range_label(parent, count)
                 },
             );
             let empty_illustration = crate::polished::enabled()
@@ -556,7 +553,8 @@ mod app {
             }
             crate::home_stats::set_home_paths(home);
         }
-        *paths = all.into_iter().skip(offset).take(capacity).collect();
+        *paths = all.into_iter().skip(fill).take(fill_capacity).collect();
+        SetPropW(parent, wide("library-fill-offset").as_ptr(), (fill + 1) as _);
         SetPropW(parent, wide("library-filled").as_ptr(), (paths.len() + 1) as _);
         for (i, row) in rows.iter().enumerate() {
             if let Some(p) = paths.get(i) {
@@ -605,7 +603,12 @@ mod app {
             InvalidateRect(*row, std::ptr::null(), 0);
         }
     }
+    const SCROLL_TIMER: usize = 0x5a51;
     unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
+        if msg == WM_TIMER && w == SCROLL_TIMER {
+            PostThreadMessageW(GetCurrentThreadId(), WM_HOTKEY, crate::ctl_ids::SCROLL_TICK, 0);
+            return 0;
+        }
         if let Some(result) = crate::background::handle(hwnd, msg, l) {
             return result;
         }
@@ -626,7 +629,7 @@ mod app {
                 let in_library = match mode {
                     1 | 3 if crate::nav::compact_page(mode, crate::polished::enabled(), false) == Some(1) => {
                         // Clips page of Compact/Stacked: the list starts under the filters.
-                        p.x >= 24 && p.y >= 150 && p.y < 622
+                        p.x >= 24 && p.y >= 150
                     }
                     1 => p.x >= 24 && p.y >= 372 && p.y < 590,
                     2 => p.x >= 396 && p.y >= 88 && p.y < 602,
@@ -883,6 +886,11 @@ mod app {
             let mut dir = crate::save_folder::load(&root);
             fs::create_dir_all(&dir)
                 .map_err(|e| format!("Cannot create Clips: {e}. Extract to a writable folder."))?;
+            // Keep exactly one previous launch: the old capture log becomes diagnostics.old.txt
+            // (replacing any older backup) instead of being overwritten.
+            if root.join("diagnostics.txt").is_file() {
+                let _ = fs::rename(root.join("diagnostics.txt"), root.join("diagnostics.old.txt"));
+            }
             let log = Arc::new(Mutex::new(
                 fs::File::create(root.join("diagnostics.txt")).map_err(|e| e.to_string())?,
             ));
@@ -1064,8 +1072,8 @@ mod app {
             let audiolabel = label(hwnd, "Starting audio...", 48, 520, 514, 70, font);
             let rightheading = label(hwnd, "RECENT CLIPS", 630, 122, 170, 24, font);
             let mut recentrows = Vec::new();
-            for i in 0..5 {
-                recentrows.push(crate::ui::replay_card(hwnd, 100 + i, font));
+            for i in 0..crate::ctl_ids::LIB_ROWS {
+                recentrows.push(crate::ui::replay_card(hwnd, crate::ctl_ids::row_id(i) as usize, font));
             }
             // Sidebar Home: the newest clips as real cards (thumbnail, click to open) and a
             // "View all" link to the Clips page. Hidden until the Home layout shows them.
@@ -1991,6 +1999,11 @@ mod app {
             let mut paused = false;
             let mut ready = false;
             let mut failed = false;
+            // Automatic restart after an unexpected capture stop (see autorestart.rs).
+            let mut auto_tries: u32 = 0;
+            let mut auto_at: Option<Instant> = None;
+            let mut auto_firing = false;
+            let mut healthy_since: Option<Instant> = None;
             let mut began = Instant::now();
             let mut last = Instant::now();
             if pref("hotkey", 0x447) != 0x447 {
@@ -3028,15 +3041,43 @@ mod app {
                                 let offset =
                                     GetPropW(hwnd, wide("library-offset").as_ptr()) as usize;
                                 let count = GetPropW(hwnd, wide("library-count").as_ptr()) as usize;
-                                let next = match msg.wParam {
-                                    37 => offset.saturating_sub(1),
-                                    38 => offset.saturating_add(1),
+                                let per = crate::library_view::per_row_for(hwnd);
+                                let wanted = match msg.wParam {
+                                    37 => offset.saturating_sub(per),
+                                    38 => offset.saturating_add(per),
                                     _ => msg.lParam.max(0) as usize,
+                                };
+                                crate::library_view::scroll_to(hwnd, wanted, count);
+                                if crate::smooth::animating() {
+                                    SetTimer(hwnd, SCROLL_TIMER, 16, None);
                                 }
-                                .min(count.saturating_sub(crate::library_view::capacity_for(hwnd)));
-                                SetPropW(hwnd, wide("library-offset").as_ptr(), next as _);
                                 refresh_recent(&dir, &recentrows, &mut recentpaths, !settings_open);
-                                crate::thumbs::request(recentpaths.clone(), thumbtx.clone());
+                                crate::thumbs::request_missing(recentpaths.clone(), thumbtx.clone());
+                            }
+                            crate::ctl_ids::SCROLL_TICK => {
+                                let moving = crate::smooth::animating();
+                                let (first, _) = crate::library_view::view_state(hwnd);
+                                let filled = GetPropW(hwnd, wide("library-fill-offset").as_ptr()) as usize;
+                                if filled != first + 1 || !moving {
+                                    let started = std::time::Instant::now();
+                                    // A new first row rebinds every card: hold painting, repaint the grid once.
+                                    SendMessageW(hwnd, WM_SETREDRAW, 0, 0);
+                                    refresh_recent(&dir, &recentrows, &mut recentpaths, !settings_open);
+                                    SendMessageW(hwnd, WM_SETREDRAW, 1, 0);
+                                    crate::library_view::redraw_grid(hwnd, &crate::library_view::geom_for(hwnd));
+                                    crate::thumbs::request_missing(recentpaths.clone(), thumbtx.clone());
+                                    let ms = started.elapsed().as_millis();
+                                    if ms > 40 && crate::ui_slow_log_allowed() {
+                                        let n = GetPropW(hwnd, wide("library-count").as_ptr()) as usize;
+                                        writeln!(log.lock().unwrap(), "UI SLOW scroll refresh {ms} ms (clips={n})").ok();
+                                    }
+                                } else {
+                                    let count = GetPropW(hwnd, wide("library-count").as_ptr()) as usize;
+                                    crate::library_view::place_rows_scroll(hwnd, &recentrows, &crate::library_view::geom_for(hwnd), count);
+                                }
+                                if !moving {
+                                    KillTimer(hwnd, SCROLL_TIMER);
+                                }
                             }
                             85 => {
                                 if let Err(e) = crate::library_view::manage_tags(hwnd, font, &dir) {
@@ -3480,20 +3521,34 @@ mod app {
                                     }
                                 }
                             }
-                            220..=224 => {
-                                if let Some(p) = recentpaths.get(msg.wParam - 220).cloned() {
+                            c if matches!(crate::ctl_ids::row_cmd_decode(c), Some((2, _))) || matches!(crate::ctl_ids::home_cmd_decode(c), Some((2, _))) => {
+                                let home = crate::ctl_ids::home_cmd_decode(c).map(|d| d.1);
+                                let picked = match home {
+                                    Some(i) => crate::home_stats::home_path(i),
+                                    None => recentpaths.get(crate::ctl_ids::row_cmd_decode(c).map(|d| d.1).unwrap_or(0)).cloned(),
+                                };
+                                if let Some(p) = picked {
                                     match crate::favourites::toggle(&p) {
                                         Ok(on) => {
                                             set(result, if on { "Added to favourites." } else { "Removed from favourites." });
                                             refresh_recent(&dir, &recentrows, &mut recentpaths, !settings_open);
+                                            if let Some(i) = home {
+                                                InvalidateRect(GetDlgItem(hwnd, crate::ctl_ids::home_id(i)), std::ptr::null(), 0);
+                                            }
                                         }
                                         Err(e) => set(result, &format!("Favourite not saved: {e}")),
                                     }
                                 }
                             }
-                            200..=204 | 210..=214 => {
-                                let from_trash = msg.wParam >= 210;
-                                if let Some(p) = recentpaths.get(msg.wParam - if from_trash { 210 } else { 200 }).cloned() {
+                            c if matches!(crate::ctl_ids::row_cmd_decode(c), Some((0 | 1, _))) || matches!(crate::ctl_ids::home_cmd_decode(c), Some((1, _))) => {
+                                let (from_trash, picked) = match crate::ctl_ids::home_cmd_decode(c) {
+                                    Some((_, i)) => (true, crate::home_stats::home_path(i)),
+                                    None => {
+                                        let (kind, row) = crate::ctl_ids::row_cmd_decode(c).unwrap_or((0, 0));
+                                        (kind == 1, recentpaths.get(row).cloned())
+                                    }
+                                };
+                                if let Some(p) = picked {
                                     let menu = CreatePopupMenu();
                                     for (id, text) in [
                                         (301, "Open clip"),
@@ -3643,7 +3698,12 @@ mod app {
                                 } else {
                                     crate::ui::transition::snapshot(hwnd)
                                 };
+                                let started = std::time::Instant::now();
                                 crate::polished::set_nav_page((msg.wParam - 110) as usize);
+                                // Hold painting while the rows are refilled and every control is moved,
+                                // then paint once (the same pattern as the Settings toggle), so the old
+                                // and the new page are never on screen half and half.
+                                SendMessageW(hwnd, WM_SETREDRAW, 0, 0);
                                 // Fill the rows for the new page's capacity before they are shown.
                                 refresh_recent(&dir, &recentrows, &mut recentpaths, !settings_open);
                                 crate::display::apply(
@@ -3654,10 +3714,20 @@ mod app {
                                     &recentrows,
                                     large_cards,
                                 );
-                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                                SendMessageW(hwnd, WM_SETREDRAW, 1, 0);
+                                RedrawWindow(
+                                    hwnd,
+                                    std::ptr::null(),
+                                    std::ptr::null_mut(),
+                                    RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE,
+                                );
                                 if let Some(f) = fade {
-                                    UpdateWindow(hwnd);
                                     crate::ui::transition::play(hwnd, f);
+                                }
+                                let ms = started.elapsed().as_millis();
+                                if ms > 60 && crate::ui_slow_log_allowed() {
+                                    let n = GetPropW(hwnd, wide("library-count").as_ptr()) as usize;
+                                    writeln!(log.lock().unwrap(), "UI SLOW page switch {ms} ms (clips={n})").ok();
                                 }
                             }
                             x if x == crate::ctl_ids::HOME_SUBPAGE => {
@@ -3743,11 +3813,11 @@ mod app {
                                     PostThreadMessageW(GetCurrentThreadId(), WM_HOTKEY, 111, 0);
                                 }
                             }
-                            100..=104 | 120..=123 => {
+                            100..=104 | 162..=174 | 120..=123 => {
                                 let picked = if msg.wParam >= 120 {
                                     crate::home_stats::home_path((msg.wParam - 120) as usize)
                                 } else {
-                                    recentpaths.get((msg.wParam - 100) as usize).cloned()
+                                    crate::ctl_ids::row_index(msg.wParam as i32).and_then(|r| recentpaths.get(r).cloned())
                                 };
                                 if let Some(p) = picked.as_ref() {
                                     if crate::library::state().lock().unwrap().active {
@@ -3824,6 +3894,8 @@ mod app {
                                 ring = Arc::new(Mutex::new(Ring::with_seconds(buffer_seconds)));
                                 paused = true;
                                 failed = true;
+                                auto_at = None;
+                                auto_firing = false;
                                 ready = false;
                                 set(capturebutton, "Resume replay");
                                 set(status, "Replay paused");
@@ -3859,6 +3931,13 @@ mod app {
                                     set(result, "Wait for the current save before restarting.");
                                     continue;
                                 }
+                                // A restart the user asked for starts the automatic attempts over.
+                                if !auto_firing {
+                                    auto_tries = 0;
+                                }
+                                auto_firing = false;
+                                auto_at = None;
+                                healthy_since = None;
                                 set(
                                     result,
                                     "Capture restarted. A fresh replay buffer is filling.",
@@ -4270,6 +4349,24 @@ mod app {
                                 .is_some_and(|p| p.at.elapsed() > Duration::from_secs(5)),
                         )
                     };
+                    // Automatic restart: same path as the Restart button (message 4). If the button
+                    // path refused (a save started meanwhile) the capture is still failed, so retry soon.
+                    if auto_firing && failed {
+                        auto_firing = false;
+                        auto_at = Some(Instant::now() + Duration::from_secs(5));
+                    }
+                    if let Some(t) = auto_at {
+                        let saving_now = saving.load(Ordering::SeqCst);
+                        if crate::autorestart::should_fire(failed, paused, saving_now, Instant::now() >= t) {
+                            auto_at = None;
+                            auto_tries += 1;
+                            auto_firing = true;
+                            writeln!(log.lock().unwrap(), "AUTO RESTART starting (attempt {auto_tries})").ok();
+                            PostThreadMessageW(GetCurrentThreadId(), WM_HOTKEY, 4, 0);
+                        } else if !failed || paused {
+                            auto_at = None;
+                        }
+                    }
                     if recording && (error.is_some() || stale) {
                         crate::recording::stop(&recordtap);
                         recording = false;
@@ -4323,13 +4420,35 @@ mod app {
                             continue;
                         }
                         failed = true;
+                        healthy_since = None;
                         EnableWindow(restartbutton, 1);
                         EnableWindow(savebutton, 0);
                         set(status, "Capture stopped");
-                        set(
-                            result,
-                            "Capture stopped. Saved clips are safe; Restart to resume.",
-                        );
+                        match crate::autorestart::next_delay(auto_tries) {
+                            Some(d) => {
+                                auto_at = Some(Instant::now() + d);
+                                writeln!(
+                                    log.lock().unwrap(),
+                                    "AUTO RESTART scheduled in {}s (attempt {} of {}) after: {error:?}",
+                                    d.as_secs(),
+                                    auto_tries + 1,
+                                    crate::autorestart::DELAYS_S.len()
+                                )
+                                .ok();
+                                set(
+                                    result,
+                                    &format!("Capture stopped unexpectedly. Restarting automatically in {}s. Saved clips are safe.", d.as_secs()),
+                                );
+                            }
+                            None => {
+                                auto_at = None;
+                                writeln!(log.lock().unwrap(), "AUTO RESTART gave up after {} attempts", auto_tries).ok();
+                                set(
+                                    result,
+                                    "Capture stopped. Automatic restart gave up after repeated failures. Saved clips are safe; press Restart.",
+                                );
+                            }
+                        }
                         set(detail,"Press Restart capture after sleep, locking Windows or display changes.\nIf it still fails, open Diagnostics and send the error text.");
                     }
                     if has_frames && !failed {
@@ -4345,6 +4464,8 @@ mod app {
                             }
                         }
                         ready = true;
+                        let since = *healthy_since.get_or_insert_with(Instant::now);
+                        auto_tries = crate::autorestart::tries_after_healthy(auto_tries, since.elapsed().as_secs());
                         EnableWindow(restartbutton, 1);
                         EnableWindow(savebutton, 1);
                         set(
@@ -4488,6 +4609,12 @@ mod app {
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
     }
+}
+#[cfg(windows)]
+/// At most 60 "UI SLOW" lines per launch, so a slow disk cannot grow the capture log.
+fn ui_slow_log_allowed() -> bool {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60
 }
 fn startup_note(message: &str) {
     use std::io::Write;

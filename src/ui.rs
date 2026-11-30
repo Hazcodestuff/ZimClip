@@ -3,9 +3,12 @@ use std::{
     path::PathBuf,
     sync::{Mutex, OnceLock},
 };
-fn images() -> &'static Mutex<BTreeMap<PathBuf, usize>> {
-    static V: OnceLock<Mutex<BTreeMap<PathBuf, usize>>> = OnceLock::new();
-    V.get_or_init(Default::default)
+fn images() -> &'static Mutex<crate::thumb_cache::ThumbCache> {
+    static V: OnceLock<Mutex<crate::thumb_cache::ThumbCache>> = OnceLock::new();
+    V.get_or_init(|| Mutex::new(crate::thumb_cache::ThumbCache::new(crate::thumb_cache::CAPACITY)))
+}
+pub fn has_thumb(path: &std::path::Path) -> bool {
+    images().lock().unwrap().contains(path)
 }
 fn rows() -> &'static Mutex<BTreeMap<usize, PathBuf>> {
     static V: OnceLock<Mutex<BTreeMap<usize, PathBuf>>> = OnceLock::new();
@@ -13,15 +16,9 @@ fn rows() -> &'static Mutex<BTreeMap<usize, PathBuf>> {
 }
 pub fn store_thumb(path: PathBuf, bitmap: usize) {
     unsafe {
-        let mut cache = images().lock().unwrap();
-        if let Some(old) = cache.insert(path.clone(), bitmap) {
+        let gone = images().lock().unwrap().insert(path, bitmap);
+        for old in gone {
             DeleteObject(old as _);
-        }
-        while cache.len() > 10 {
-            let key = cache.keys().find(|k| **k != path).unwrap().clone();
-            if let Some(old) = cache.remove(&key) {
-                DeleteObject(old as _);
-            }
         }
     }
 }
@@ -555,7 +552,7 @@ unsafe fn handle_inner(hwnd: HWND, msg: u32, w: usize, l: isize) -> Option<isize
             if crate::polished::draw_section(d) {
                 return Some(1);
             }
-            if (100..=104).contains(&d.CtlID) || (120..=123).contains(&d.CtlID) {
+            if crate::ctl_ids::row_index(d.CtlID as i32).is_some() || (120..=123).contains(&d.CtlID) {
                 let path = rows().lock().unwrap().get(&(d.hwndItem as usize)).cloned();
                 let bitmap = path
                     .as_ref()
@@ -867,7 +864,7 @@ unsafe fn handle_inner(hwnd: HWND, msg: u32, w: usize, l: isize) -> Option<isize
                         .as_ptr(),
                 )
                 .is_null()
-            } else if (100..=104).contains(&d.CtlID) {
+            } else if crate::ctl_ids::row_index(d.CtlID as i32).is_some() {
                 rows()
                     .lock()
                     .unwrap()
@@ -946,7 +943,7 @@ unsafe fn handle_inner(hwnd: HWND, msg: u32, w: usize, l: isize) -> Option<isize
                 r.left += 1;
                 r.top += 1;
             }
-            if (100..=104).contains(&d.CtlID) {
+            if crate::ctl_ids::row_index(d.CtlID as i32).is_some() {
                 let large = r.bottom - r.top > 45;
                 let tw = if large {
                     if r.right < 300 {
@@ -1328,12 +1325,12 @@ unsafe extern "system" fn hover_proc(
             InvalidateRect(h, std::ptr::null(), 0);
         }
     }
-    if m == WM_CONTEXTMENU && (100..=104).contains(&GetDlgCtrlID(h)) {
-        let row = GetDlgCtrlID(h) - 100;
+    if m == WM_CONTEXTMENU && crate::ctl_ids::row_index(GetDlgCtrlID(h)).is_some() {
+        let row = crate::ctl_ids::row_index(GetDlgCtrlID(h)).unwrap();
         PostThreadMessageW(
             windows_sys::Win32::System::Threading::GetCurrentThreadId(),
             WM_HOTKEY,
-            200 + row as usize,
+            crate::ctl_ids::row_cmd(0, row),
             0,
         );
         return 0;
@@ -1393,13 +1390,20 @@ unsafe extern "system" fn card_proc(h: HWND, m: u32, w: usize, l: isize) -> isiz
             if pressed && x >= 0 && y >= 0 && x < r.right && y < r.bottom {
                 // The trash icon on a library card asks to delete that clip (confirmed in the app).
                 let id = GetDlgCtrlID(h);
-                if (100..=104).contains(&id) && !crate::library::state().lock().unwrap().active {
+                // Library rows and the sidebar Home recent cards (120..=123) draw the same star and
+                // trash, so both hit-test the same way. ctl_ids maps each to its own commands.
+                let cmd_for = |kind: usize| {
+                    crate::ctl_ids::row_index(id)
+                        .map(|r| crate::ctl_ids::row_cmd(kind, r))
+                        .or_else(|| crate::ctl_ids::home_index(id).map(|i| crate::ctl_ids::home_cmd(kind, i)))
+                };
+                if cmd_for(1).is_some() && !crate::library::state().lock().unwrap().active {
                     let st = crate::library_view::star_hit(h);
                     if x >= st.left && x < st.right && y >= st.top && y < st.bottom {
                         PostThreadMessageW(
                             windows_sys::Win32::System::Threading::GetCurrentThreadId(),
                             WM_HOTKEY,
-                            220 + (id - 100) as usize,
+                            cmd_for(2).unwrap(),
                             0,
                         );
                         return 0;
@@ -1409,7 +1413,7 @@ unsafe extern "system" fn card_proc(h: HWND, m: u32, w: usize, l: isize) -> isiz
                         PostThreadMessageW(
                             windows_sys::Win32::System::Threading::GetCurrentThreadId(),
                             WM_HOTKEY,
-                            210 + (id - 100) as usize,
+                            cmd_for(1).unwrap(),
                             0,
                         );
                         return 0;
@@ -1480,7 +1484,7 @@ pub unsafe fn replay_card(
         std::ptr::null(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP,
         630,
-        180 + (id - 100) as i32 * 58,
+        180 + crate::ctl_ids::row_index(id as i32).unwrap_or(0) as i32 * 58,
         274,
         56,
         parent,
@@ -2565,10 +2569,7 @@ pub unsafe fn replay_scroll(parent: HWND, x: i32, y: i32, w: i32, h: i32) -> HWN
 unsafe extern "system" fn replay_scroll_proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
     let parent = GetParent(h);
     let key: Vec<u16> = "library-count".encode_utf16().chain(Some(0)).collect();
-    let off: Vec<u16> = "library-offset".encode_utf16().chain(Some(0)).collect();
     let count = GetPropW(parent, key.as_ptr()) as usize;
-    let offset = GetPropW(parent, off.as_ptr()) as usize;
-    let cap = crate::library_view::capacity_for(parent);
     let mut r = RECT::default();
     GetClientRect(h, &mut r);
     match m {
@@ -2581,9 +2582,7 @@ unsafe extern "system" fn replay_scroll_proc(h: HWND, m: u32, w: usize, l: isize
             if m == WM_LBUTTONDOWN {
                 windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(h);
             }
-            let thumb = (r.bottom * cap as i32 / count.max(cap) as i32).clamp(28, r.bottom);
-            let y = ((l >> 16) as i16 as i32 - thumb / 2).clamp(0, (r.bottom - thumb).max(1));
-            let value = y as usize * count.saturating_sub(cap) / (r.bottom - thumb).max(1) as usize;
+            let value = crate::library_view::offset_for_drag(parent, count, (l >> 16) as i16 as i32, r.bottom);
             windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
                 windows_sys::Win32::System::Threading::GetCurrentThreadId(),
                 WM_HOTKEY,
@@ -2601,10 +2600,8 @@ unsafe extern "system" fn replay_scroll_proc(h: HWND, m: u32, w: usize, l: isize
             let brush = CreateSolidBrush(panel());
             FillRect(dc, &r, brush);
             DeleteObject(brush);
-            if count > cap {
+            if let Some((top, th)) = crate::library_view::thumb_for(parent, count, r.bottom) {
                 rounded(dc, r, bg(), bg(), 10);
-                let th = (r.bottom * cap as i32 / count as i32).clamp(28, r.bottom);
-                let top = (r.bottom - th) * offset as i32 / count.saturating_sub(cap).max(1) as i32;
                 rounded(
                     dc,
                     RECT {

@@ -11,6 +11,9 @@ pub const BUTTON_Y: i32 = 60;
 pub const FOOTER_Y: i32 = 28;
 /// The library has five row controls (ids 100 to 104).
 pub const MAX_ROWS: usize = 5;
+/// Library row controls that exist (ids from ctl_ids::row_id). A pixel-scrolled grid needs a
+/// few more than it shows: the partly visible rows above and below the viewport.
+pub const LIB_ROWS_MAX: usize = crate::ctl_ids::LIB_ROWS;
 /// Action row (Open/Select/Refresh/Tags) height and its gap above the footer band's content.
 pub const ACTION_H: i32 = 32;
 /// Large thumbnail cards: a 16:9 picture plus the title and detail lines.
@@ -119,7 +122,7 @@ pub fn rows_fit(g: &LibGeom) -> usize {
     } else {
         ((room + g.gap) / (g.row_h + g.gap)).max(1) as usize
     };
-    n.min(MAX_ROWS)
+    n.min(if g.grid { LIB_ROWS_MAX } else { MAX_ROWS })
 }
 
 /// Rect (x, y, w, h) of row `i` for this geometry.
@@ -202,6 +205,59 @@ pub fn list_bottom(g: &LibGeom) -> i32 {
     g.end - ACTION_H - ROW_ACTION_GAP
 }
 
+/// Pixel scrolling of the library. A "row" is a line of cards (grid) or one list row; items are
+/// numbered row by row, `per_row` to a line. Scroll position is the pixel offset of the content
+/// above the viewport top, so rows can be partly visible and the viewport is always filled.
+pub fn per_row(g: &LibGeom) -> usize {
+    if g.grid { g.cols.max(1) as usize } else { 1 }
+}
+/// Distance between the tops of two neighbouring rows.
+pub fn step_px(g: &LibGeom) -> i32 {
+    if g.grid { g.card_h + GRID_GAP } else { g.row_h + g.gap }
+}
+/// Height of the viewport the rows scroll in.
+pub fn view_h(g: &LibGeom) -> i32 {
+    (list_bottom(g) - g.top).max(1)
+}
+/// Highest scroll position: the last row ends at the viewport bottom. 0 when everything fits.
+pub fn max_px(g: &LibGeom, count: usize) -> i32 {
+    let rows = count.div_ceil(per_row(g)) as i32;
+    let gap = if g.grid { GRID_GAP } else { g.gap };
+    (rows * step_px(g) - gap - view_h(g)).max(0)
+}
+/// Highest first-item offset a wheel or scrollbar can ask for (a whole row).
+pub fn max_offset(g: &LibGeom, count: usize) -> usize {
+    let step = step_px(g).max(1);
+    (max_px(g, count) + step - 1) as usize / step as usize * per_row(g)
+}
+/// Row controls needed to cover the viewport at any scroll position.
+pub fn ctl_cap(g: &LibGeom) -> usize {
+    let rows = (view_h(g) / step_px(g).max(1)) as usize + 2;
+    (rows * per_row(g)).min(LIB_ROWS_MAX)
+}
+/// Scroll position (px) that puts the row holding item `offset` at the viewport top, held at
+/// the maximum on the last page.
+pub fn offset_px(g: &LibGeom, offset: usize, count: usize) -> i32 {
+    ((offset / per_row(g)) as i32 * step_px(g)).min(max_px(g, count))
+}
+/// First item to draw and the pixel shift of its row above the viewport top, for scroll `px`.
+pub fn view_at(g: &LibGeom, px: f32) -> (usize, i32) {
+    let step = step_px(g).max(1) as f32;
+    let px = px.max(0.);
+    let row = (px / step).floor();
+    (row as usize * per_row(g), (px - row * step).round() as i32)
+}
+/// Rect of control `i` when the controls start `row_delta` rows below the first row of the view
+/// and the content is shifted up by `shift` px, plus the part of it (top, bottom in its own
+/// coordinates) that lies inside the viewport, or None when nothing shows.
+pub fn row_rect_scrolled(g: &LibGeom, i: usize, row_delta: i32, shift: i32) -> ((i32, i32, i32, i32), Option<(i32, i32)>) {
+    let (x, y, w, h) = row_rect(g, i);
+    let y = y + row_delta * step_px(g) - shift;
+    let vis_t = (g.top - y).max(0);
+    let vis_b = (list_bottom(g) - y).min(h);
+    ((x, y, w, h), if vis_b > vis_t { Some((vis_t, vis_b)) } else { None })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,7 +296,7 @@ mod tests {
                     if gmode == 3 && !polished && h < LEGACY_STACKED_MIN_H { continue; }
                     let g = lib_geom(gmode, mode, large, polished, cpage1, w, h);
                     let n = rows_fit(&g);
-                    assert!((1..=MAX_ROWS).contains(&n), "{gmode} {large} {h}");
+                    assert!((1..=LIB_ROWS_MAX).contains(&n), "{gmode} {large} {h}");
                     // Card never enters the footer band; the action row is inside the card.
                     assert!(g.end <= content_bottom(h), "end {gmode} {large} {h}");
                     for i in 0..n {
@@ -754,5 +810,62 @@ mod sidebar_tests {
         assert_eq!(sidebar_shift(content_bottom(689)), -68);
         assert!(SIDEBAR_HOME_BOTTOM + sidebar_shift(content_bottom(SIDEBAR_FLOOR_H)) <= content_bottom(SIDEBAR_FLOOR_H));
         assert_eq!(SIDEBAR_FLOOR_H, 632);
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::*;
+    #[test]
+    fn a_wide_grid_fills_the_viewport_with_a_partly_visible_second_row() {
+        // The reported case: three-card Clips page of the sidebar layout at the normal height.
+        let g = lib_geom(4, 4, true, true, false, 1104, 698);
+        assert!(g.grid && g.cols == 3);
+        let (view, step) = (view_h(&g), step_px(&g));
+        assert!(view > step, "a second row must at least start inside the view ({view} vs {step})");
+        // Enough controls for the full view at any shift.
+        let need = ((view + step - 1) / step + 1) as usize * 3;
+        assert!(ctl_cap(&g) >= need.min(LIB_ROWS_MAX), "{} < {need}", ctl_cap(&g));
+        // Second row is visible at least partly with no shift; its clip never leaves the viewport.
+        let (_, vis) = row_rect_scrolled(&g, 3, 0, 0);
+        let (t, b) = vis.expect("second row shows");
+        assert!(b > t);
+        let ((_, y, _, _), _) = row_rect_scrolled(&g, 3, 0, 0);
+        assert!(y + b <= list_bottom(&g));
+    }
+    #[test]
+    fn scroll_limits_follow_the_content() {
+        let g = lib_geom(4, 4, true, true, false, 1104, 698);
+        let step = step_px(&g);
+        assert_eq!(max_px(&g, 0), 0);
+        assert_eq!(max_px(&g, 3), 0);
+        // 47 clips, 3 across: 16 rows. The last row ends at the viewport bottom.
+        let max = max_px(&g, 47);
+        assert_eq!(max, 16 * step - GRID_GAP - view_h(&g));
+        assert_eq!(max_offset(&g, 47) % 3, 0);
+        assert!(offset_px(&g, max_offset(&g, 47), 47) == max);
+        assert_eq!(offset_px(&g, 0, 47), 0);
+        assert_eq!(offset_px(&g, 3, 47), step);
+        // The view at a position names its first row and the shift inside it.
+        assert_eq!(view_at(&g, 0.), (0, 0));
+        assert_eq!(view_at(&g, step as f32 + 10.), (3, 10));
+        assert_eq!(view_at(&g, max as f32).0 % 3, 0);
+    }
+    #[test]
+    fn rows_scroll_up_and_clip_at_both_edges() {
+        let g = lib_geom(4, 4, true, true, false, 1104, 698);
+        let (_, vis) = row_rect_scrolled(&g, 0, 0, 40);
+        let (t, _) = vis.unwrap();
+        assert_eq!(t, 40, "the top 40 px of the first card are above the viewport");
+        // Fully scrolled past: no part shows.
+        assert!(row_rect_scrolled(&g, 0, 0, step_px(&g)).1.is_none());
+        // Far below the viewport: nothing shows.
+        assert!(row_rect_scrolled(&g, 17, 0, 0).1.is_none());
+    }
+    #[test]
+    fn list_mode_keeps_its_established_visible_rows() {
+        let g = lib_geom(0, 0, false, true, false, 970 - 16, 698);
+        assert_eq!(rows_fit(&g), 5);
+        assert!(ctl_cap(&g) >= 6);
     }
 }

@@ -3,6 +3,14 @@ use windows::{
     core::PCWSTR,
     Win32::{Foundation::SIZE, System::Com::*, UI::Shell::*},
 };
+/// Like `request`, but only for clips whose thumbnail is not already held, so scrolling does not
+/// regenerate (and re-store) the thumbnails that are already on screen.
+pub fn request_missing(paths: Vec<PathBuf>, sender: Sender<(PathBuf, usize)>) {
+    let missing: Vec<PathBuf> = paths.into_iter().filter(|p| !crate::ui::has_thumb(p)).collect();
+    if !missing.is_empty() {
+        request(missing, sender);
+    }
+}
 pub fn request(paths: Vec<PathBuf>, sender: Sender<(PathBuf, usize)>) {
     std::thread::spawn(move || unsafe {
         if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {

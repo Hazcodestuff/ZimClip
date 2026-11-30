@@ -702,6 +702,10 @@ pub unsafe fn manage_tags(parent: HWND, font: HFONT, dir: &Path) -> Result<(), S
 /// Rows the library can draw and count right now, from the window's own state. Every consumer
 /// (drawing, offset limits, paging, wheel) uses this one value.
 pub unsafe fn capacity_for(h: HWND) -> usize {
+    crate::layout_plan::rows_fit(&geom_for(h))
+}
+/// Library geometry from the window's own state (the same inputs `layout` uses).
+pub unsafe fn geom_for(h: HWND) -> crate::layout_plan::LibGeom {
     let mut cr = RECT::default();
     GetClientRect(h, &mut cr);
     let mode = GetPropW(h, wide("display-layout").as_ptr()) as usize;
@@ -711,7 +715,163 @@ pub unsafe fn capacity_for(h: HWND) -> usize {
     crate::nav::set_stacked_short(cr.bottom < crate::layout_plan::LEGACY_STACKED_SIDE_BY_SIDE_MIN_H);
     let cpage1 = crate::nav::compact_page(mode, polished, false) == Some(1);
     let gmode = if cpage1 { if mode == 3 { 6 } else { 5 } } else { mode };
-    crate::layout_plan::rows_fit(&crate::layout_plan::lib_geom(gmode, mode, large, polished, cpage1, cr.right, cr.bottom))
+    crate::layout_plan::lib_geom(gmode, mode, large, polished, cpage1, cr.right, cr.bottom)
+}
+/// Row controls that must hold a clip so the viewport is full at any scroll position.
+pub unsafe fn fill_capacity_for(h: HWND) -> usize {
+    crate::layout_plan::ctl_cap(&geom_for(h))
+}
+/// Highest first-item offset for `count` clips (a whole row of cards).
+pub unsafe fn max_offset_for(h: HWND, count: usize) -> usize {
+    crate::layout_plan::max_offset(&geom_for(h), count)
+}
+/// Cards per line of the current library (1 in the list).
+pub unsafe fn per_row_for(h: HWND) -> usize {
+    crate::layout_plan::per_row(&geom_for(h))
+}
+/// Make the saved offset legal for the current size and count, and bring the glide in line with
+/// it: a glide that is running keeps going (its target is moved inside the limits), at rest the
+/// position jumps to the offset. Returns the legal offset.
+pub unsafe fn sync_scroll(h: HWND, count: usize) -> usize {
+    let g = geom_for(h);
+    let per = crate::layout_plan::per_row(&g);
+    let offset = (GetPropW(h, wide("library-offset").as_ptr()) as usize).min(crate::layout_plan::max_offset(&g, count)) / per * per;
+    SetPropW(h, wide("library-offset").as_ptr(), offset as _);
+    let max = crate::layout_plan::max_px(&g, count) as f32;
+    crate::smooth::clamp(max);
+    if !crate::smooth::animating() {
+        crate::smooth::settle(crate::layout_plan::offset_px(&g, offset, count) as f32);
+    }
+    offset
+}
+/// First clip to draw (from the scroll position) and the pixel shift of its row.
+pub unsafe fn view_state(h: HWND) -> (usize, i32) {
+    crate::layout_plan::view_at(&geom_for(h), crate::smooth::value())
+}
+/// Ask for a new offset (whole rows): glide there, or jump when motion is off.
+pub unsafe fn scroll_to(h: HWND, wanted: usize, count: usize) {
+    let g = geom_for(h);
+    let per = crate::layout_plan::per_row(&g);
+    let offset = wanted.min(crate::layout_plan::max_offset(&g, count)) / per * per;
+    SetPropW(h, wide("library-offset").as_ptr(), offset as _);
+    let animate = crate::ui::motion::allowed(h) && IsWindowVisible(h) != 0;
+    crate::smooth::retarget(crate::layout_plan::offset_px(&g, offset, count) as f32, animate);
+}
+/// Thumb (top, height) of the scrollbar in a track `track` px tall, or None when nothing scrolls.
+pub unsafe fn thumb_for(h: HWND, count: usize, track: i32) -> Option<(i32, i32)> {
+    let g = geom_for(h);
+    let max = crate::layout_plan::max_px(&g, count);
+    if max <= 0 || track <= 0 {
+        return None;
+    }
+    let content = max + crate::layout_plan::view_h(&g);
+    let th = (track as i64 * crate::layout_plan::view_h(&g) as i64 / content as i64).clamp(28, track as i64) as i32;
+    let pos = (crate::smooth::value() / max as f32).clamp(0., 1.);
+    Some((((track - th) as f32 * pos).round() as i32, th))
+}
+/// Offset for a scrollbar drag to track position `y` in a `track` px tall bar.
+pub unsafe fn offset_for_drag(h: HWND, count: usize, y: i32, track: i32) -> usize {
+    let g = geom_for(h);
+    let th = thumb_for(h, count, track).map(|t| t.1).unwrap_or(track);
+    let frac = (y - th / 2).clamp(0, (track - th).max(1)) as f32 / (track - th).max(1) as f32;
+    let px = (crate::layout_plan::max_px(&g, count) as f32 * frac).round() as i32;
+    let step = crate::layout_plan::step_px(&g).max(1);
+    ((px + step / 2) / step) as usize * crate::layout_plan::per_row(&g)
+}
+/// "a-b of N / sort": the clips the view shows now (partly visible ones count).
+pub unsafe fn range_label(h: HWND, count: usize) -> String {
+    let g = geom_for(h);
+    let (first, shift) = view_state(h);
+    let per = crate::layout_plan::per_row(&g);
+    let rows = ((crate::layout_plan::view_h(&g) + shift + crate::layout_plan::step_px(&g) - 1) / crate::layout_plan::step_px(&g).max(1)).max(1) as usize;
+    let sort = crate::catalog::filter().lock().unwrap().sort.min(3);
+    format!(
+        "{}-{} of {}{}",
+        if count == 0 { 0 } else { first + 1 },
+        (first + rows * per).min(count),
+        count,
+        [" / newest", " / oldest", " / longest", " / shortest"][sort]
+    )
+}
+unsafe fn refresh_hint(h: HWND, count: usize) {
+    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let hint = GetPropW(h, wide("library-hint").as_ptr()) as HWND;
+    if hint.is_null() || count == 0 {
+        return;
+    }
+    let text = range_label(h, count);
+    let mut last = LAST.lock().unwrap();
+    if *last != text {
+        SetWindowTextW(hint, wide(&text).as_ptr());
+        InvalidateRect(hint, std::ptr::null(), 0);
+        *last = text;
+    }
+}
+/// Place the row controls for the current scroll position and clip each to the viewport, so a
+/// card half scrolled out of view never draws over the filters or the action row.
+pub unsafe fn place_rows(h: HWND, rows: &[HWND], g: &crate::layout_plan::LibGeom, count: usize) {
+    place_rows_inner(h, rows, g, count, 1);
+}
+/// The scroll path: hold painting while every row moves, is re-clipped and shown or hidden, then
+/// repaint the grid once. Before, each row repainted on its own (SetWindowRgn with redraw) before
+/// its neighbours were placed, so a row went blank for a frame or drew over the header. Only for
+/// callers that are not already holding painting (`layout` can be inside such a hold).
+pub unsafe fn place_rows_scroll(h: HWND, rows: &[HWND], g: &crate::layout_plan::LibGeom, count: usize) {
+    SendMessageW(h, WM_SETREDRAW, 0, 0);
+    place_rows_inner(h, rows, g, count, 0);
+    SendMessageW(h, WM_SETREDRAW, 1, 0);
+    redraw_grid(h, g);
+}
+/// One repaint of the card area (and the cards in it), after painting was held.
+pub unsafe fn redraw_grid(h: HWND, g: &crate::layout_plan::LibGeom) {
+    // The card area down to the bottom of the window: a card that was just clipped or moved must
+    // not leave pixels on the action bar and footer, which the grid area alone would not repaint.
+    let mut cr = RECT::default();
+    GetClientRect(h, &mut cr);
+    let area = RECT { left: 0, top: g.top, right: cr.right, bottom: cr.bottom };
+    RedrawWindow(h, &area, std::ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE);
+}
+unsafe fn place_rows_inner(h: HWND, rows: &[HWND], g: &crate::layout_plan::LibGeom, count: usize, rgn_redraw: i32) {
+    let (first, shift) = view_state(h);
+    let compact = g.compact;
+    let stacked = g.stacked;
+    let filled_limit = match GetPropW(h, wide("library-filled").as_ptr()) as usize { 0 => usize::MAX, n => n - 1 };
+    // The controls hold the clips from `fill_at` on. When that is not where the view starts (the
+    // refresh for a new first row has not run yet) the cards are still placed where their clips
+    // belong, so nothing jumps.
+    let fill_at = match GetPropW(h, wide("library-fill-offset").as_ptr()) as usize { 0 => 0, n => n - 1 };
+    let per = crate::layout_plan::per_row(g);
+    let row_delta = (fill_at / per) as i32 - (first / per) as i32;
+    let cap = crate::layout_plan::ctl_cap(g);
+    for (i, row) in rows.iter().enumerate() {
+        SetPropW(*row, wide("library-grid").as_ptr(), g.grid as usize as _);
+        SetPropW(*row, wide("library-dense").as_ptr(), ((compact || stacked) && !g.grid) as usize as _);
+        let ((rx, ry, rw, rh), vis) = crate::layout_plan::row_rect_scrolled(g, i, row_delta, shift);
+        let show = i < cap && fill_at + i < count && i < filled_limit && vis.is_some();
+        // Never let a row paint outside the viewport: hide a row that goes away first, set the clip
+        // (it is relative to the row, so it does not depend on where the row is) before the move,
+        // and show the row only after it is in place.
+        if !show {
+            ShowWindow(*row, SW_HIDE);
+        }
+        match vis {
+            Some((t, b)) if show && (t > 0 || b < rh) => {
+                SetWindowRgn(*row, CreateRectRgn(0, t, rw, b), rgn_redraw);
+            }
+            _ => {
+                SetWindowRgn(*row, std::ptr::null_mut(), rgn_redraw);
+            }
+        }
+        move_to(*row, rx, ry, rw, rh);
+        if show {
+            ShowWindow(*row, SW_SHOW);
+        }
+    }
+    let bar = GetDlgItem(h, 37);
+    if !bar.is_null() {
+        InvalidateRect(bar, std::ptr::null(), 0);
+    }
+    refresh_hint(h, count);
 }
 unsafe fn move_to(h: HWND, x: i32, y: i32, w: i32, z: i32) {
     crate::display::put(h, x, y, w, z);
@@ -726,7 +886,6 @@ pub unsafe fn layout(h: HWND, mode: usize, rows: &[HWND], large: bool) {
     GetClientRect(h, &mut cr);
     let slot = |key: &str| GetPropW(h, wide(&format!("slot-{key}")).as_ptr()) as HWND;
     let count = GetPropW(h, wide("library-count").as_ptr()) as usize;
-    let offset = GetPropW(h, wide("library-offset").as_ptr()) as usize;
     let polished = crate::polished::enabled();
     // Compact has two pages (Home, Clips). The Clips page uses the roomy geometry.
     let cpage = crate::nav::compact_page(mode, polished, false);
@@ -788,37 +947,15 @@ pub unsafe fn layout(h: HWND, mode: usize, rows: &[HWND], large: bool) {
     let top = g.top;
     let selecting = crate::library::state().lock().unwrap().active;
     let selected = crate::library::state().lock().unwrap().paths.len();
-    let cap = crate::layout_plan::rows_fit(&g);
     // A shorter client shows fewer rows: keep the paged-in offset inside what can be reached.
-    let offset = offset.min(count.saturating_sub(cap));
-    SetPropW(h, wide("library-offset").as_ptr(), offset as _);
-    // A row is shown only when the list was filled for it (refresh_recent records how many rows it
-    // filled), so a capacity change can never reveal an empty row before the next refresh.
-    let filled_limit = match GetPropW(h, wide("library-filled").as_ptr()) as usize { 0 => usize::MAX, n => n - 1 };
-    for (i, row) in rows.iter().enumerate() {
-        let (rx, ry, rw, rh) = crate::layout_plan::row_rect(&g, i);
-        SetPropW(*row, wide("library-grid").as_ptr(), g.grid as usize as _);
-        SetPropW(
-            *row,
-            wide("library-dense").as_ptr(),
-            ((compact || stacked) && !g.grid) as usize as _,
-        );
-        move_to(*row, rx, ry, rw, rh);
-        ShowWindow(
-            *row,
-            if i < count.saturating_sub(offset).min(cap).min(filled_limit) {
-                SW_SHOW
-            } else {
-                SW_HIDE
-            },
-        );
-    }
+    let _ = sync_scroll(h, count);
+    place_rows(h, rows, &g, count);
     move_to(
         GetDlgItem(h, 37),
         x + w - 6,
         top,
         6,
-        (end - 42 - top).max(40),
+        (crate::layout_plan::list_bottom(&g) - top).max(40),
     );
     let ay = end - crate::layout_plan::ACTION_H;
     let primary = if selecting {

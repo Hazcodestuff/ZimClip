@@ -847,7 +847,8 @@ pub(crate) const HOME_SLOTS: [&str; 11] = [
     "viewheading", "status", "simplehint", "encoder", "buffer", "sources", "source-note", "warning",
     "details", "audio", "privacy",
 ];
-pub(crate) const CLIPS_IDS: [i32; 15] = [76, 77, 78, 36, 90, 37, 70, 81, 85, 71, 100, 101, 102, 103, 104];
+/// Library controls: filters, buttons, scrollbar, then the 18 row controls (see ctl_ids::row_id).
+pub(crate) const CLIPS_IDS: [i32; 28] = [76, 77, 78, 36, 90, 37, 70, 81, 85, 71, 100, 101, 102, 103, 104, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174];
 pub(crate) const CLIPS_SLOTS: [&str; 3] = ["rightheading", "righthint", "open"];
 
 /// Home page shows the capture column; the library controls are hidden.
