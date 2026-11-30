@@ -4,7 +4,7 @@ Have you ever jumped off a 1,600 foot tall building in-game, landed a perfect 36
 
 ZimClip is a lightweight instant-replay clipper for Windows. It keeps a rolling replay buffer of your screen and audio, and a hotkey (Alt+G) saves that moment as an MP4. A built-in editor trims, scrubs and exports clips. The goal is to stay light while you play.
 
-Status: 0.22.6, Windows x64. Not code-signed, so Windows SmartScreen may warn on first run.
+Status: 0.22.7, Windows x64. Not code-signed, so Windows SmartScreen may warn on first run.
 
 ## Screenshots
 
@@ -35,11 +35,11 @@ Fine print: that is one Task Manager snapshot of `ZimClip.exe` at 54.2 MB. The c
 
 Download:
 
-- Installer: https://hadir-reminders.3jk1zs.workers.dev/dl/zimclip-0.22.6-setup.exe
-- Portable ZIP: https://hadir-reminders.3jk1zs.workers.dev/dl/zimclip-0.22.6.zip
+- Portable ZIP (0.22.7, current): https://hadir-reminders.3jk1zs.workers.dev/dl/zimclip-0.22.7.zip
+- Installer (0.22.6, older, not updated yet): https://hadir-reminders.3jk1zs.workers.dev/dl/zimclip-0.22.6-setup.exe
 
-- `ZimClip-0.22.6-setup.exe`: installs for your Windows account only, no administrator rights needed.
-- `ZimClip-0.22.6.zip`: portable. Extract into its own new folder and run `ZimClip.exe`.
+- `ZimClip-0.22.7.zip`: portable. Extract into its own new folder and run `ZimClip.exe`. ZimClip 0.22.6 users can also use "Update now" inside the app.
+- `ZimClip-0.22.6-setup.exe`: installs 0.22.6 for your Windows account only, no administrator rights needed. There is no 0.22.7 installer yet; after installing, use "Update now" to get 0.22.7.
 
 Settings and clips are kept next to `ZimClip.exe`, so use a folder you can write to.
 
